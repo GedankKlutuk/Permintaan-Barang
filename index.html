@@ -1,0 +1,453 @@
+const SHEET_BARANG = 'Barang';
+const SHEET_PERMINTAAN = 'Permintaan';
+const SHEET_DETAIL = 'DetailPermintaan';
+const SHEET_LOG = 'LogStok';
+
+const STATUS_PENDING = 'Pending';
+const STATUS_ACC = 'ACC';
+const STATUS_DITOLAK = 'Ditolak';
+const STATUS_BATAL = 'Batal';
+
+const COL_ID = 1;
+const COL_TANGGAL = 2;
+const COL_PEMOHON = 3;
+const COL_UNIT = 4;
+const COL_STATUS = 5;
+const COL_STOK_TERPOTONG = 6;
+const COL_CATATAN = 7;
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('Form Permintaan Barang')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Aplikasi Barang')
+    .addItem('Setup Spreadsheet', 'setupSpreadsheet')
+    .addItem('Proses ACC Baris Aktif', 'prosesAccBarisAktif')
+    .addToUi();
+}
+
+function setupSpreadsheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  buatSheetJikaBelumAda_(ss, SHEET_BARANG, [
+    'Kode', 'Nama Barang', 'Satuan', 'Stok', 'Stok Minimal'
+  ]);
+
+  buatSheetJikaBelumAda_(ss, SHEET_PERMINTAAN, [
+    'ID Permintaan', 'Tanggal', 'Pemohon', 'Unit/Poli',
+    'Status', 'Stok Terpotong', 'Catatan'
+  ]);
+
+  buatSheetJikaBelumAda_(ss, SHEET_DETAIL, [
+    'ID Permintaan', 'Kode Barang', 'Nama Barang', 'Qty', 'Satuan'
+  ]);
+
+  buatSheetJikaBelumAda_(ss, SHEET_LOG, [
+    'Tanggal', 'ID Permintaan', 'Kode Barang', 'Nama Barang',
+    'Tipe', 'Qty', 'Stok Awal', 'Stok Akhir', 'Keterangan'
+  ]);
+
+  const shPermintaan = ss.getSheetByName(SHEET_PERMINTAAN);
+  const ruleStatus = SpreadsheetApp.newDataValidation()
+    .requireValueInList([STATUS_PENDING, STATUS_ACC, STATUS_DITOLAK, STATUS_BATAL], true)
+    .setAllowInvalid(false)
+    .build();
+
+  shPermintaan.getRange(2, COL_STATUS, 1000, 1).setDataValidation(ruleStatus);
+
+  SpreadsheetApp.getActive().toast('Setup selesai. Silakan isi data barang di sheet Barang.');
+}
+
+function buatSheetJikaBelumAda_(ss, namaSheet, headers) {
+  let sh = ss.getSheetByName(namaSheet);
+
+  if (!sh) {
+    sh = ss.insertSheet(namaSheet);
+  }
+
+  sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+  sh.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+  sh.setFrozenRows(1);
+
+  for (let i = 1; i <= headers.length; i++) {
+    sh.autoResizeColumn(i);
+  }
+
+  return sh;
+}
+
+function getBarang() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(SHEET_BARANG);
+
+  if (!sh || sh.getLastRow() < 2) {
+    return [];
+  }
+
+  const data = sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues();
+
+  return data
+    .filter(row => row[0] && row[1])
+    .map(row => ({
+      kode: String(row[0]),
+      nama: String(row[1]),
+      satuan: String(row[2]),
+      stok: Number(row[3]) || 0,
+      stokMinimal: Number(row[4]) || 0
+    }));
+}
+
+function submitPermintaan(payload) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+
+  try {
+    if (!payload) {
+      throw new Error('Data permintaan kosong.');
+    }
+
+    const pemohon = String(payload.pemohon || '').trim();
+    const unit = String(payload.unit || '').trim();
+    const items = payload.items || [];
+
+    if (!pemohon) {
+      throw new Error('Nama pemohon wajib diisi.');
+    }
+
+    if (!unit) {
+      throw new Error('Unit/Poli wajib diisi.');
+    }
+
+    if (!items.length) {
+      throw new Error('Minimal pilih 1 barang.');
+    }
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const shPermintaan = ss.getSheetByName(SHEET_PERMINTAAN);
+    const shDetail = ss.getSheetByName(SHEET_DETAIL);
+
+    const barangMap = getBarangMap_();
+
+    const gabungan = {};
+
+    items.forEach(item => {
+      const kode = String(item.kode || '').trim();
+      const qty = Number(item.qty);
+
+      if (!kode) return;
+
+      if (!qty || qty <= 0) {
+        throw new Error('Qty harus lebih dari 0.');
+      }
+
+      if (!barangMap[kode]) {
+        throw new Error('Kode barang tidak ditemukan: ' + kode);
+      }
+
+      if (!gabungan[kode]) {
+        gabungan[kode] = 0;
+      }
+
+      gabungan[kode] += qty;
+    });
+
+    const kodeList = Object.keys(gabungan);
+
+    if (!kodeList.length) {
+      throw new Error('Minimal pilih 1 barang.');
+    }
+
+    const idPermintaan = buatIdPermintaan_();
+    const now = new Date();
+
+    shPermintaan.appendRow([
+      idPermintaan,
+      now,
+      pemohon,
+      unit,
+      STATUS_PENDING,
+      'TIDAK',
+      ''
+    ]);
+
+    const detailRows = kodeList.map(kode => {
+      const barang = barangMap[kode];
+
+      return [
+        idPermintaan,
+        kode,
+        barang.nama,
+        gabungan[kode],
+        barang.satuan
+      ];
+    });
+
+    shDetail
+      .getRange(shDetail.getLastRow() + 1, 1, detailRows.length, detailRows[0].length)
+      .setValues(detailRows);
+
+    return {
+      success: true,
+      idPermintaan: idPermintaan,
+      message: 'Permintaan berhasil dikirim dengan status Pending.'
+    };
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function onEdit(e) {
+  if (!e) return;
+
+  const range = e.range;
+  const sh = range.getSheet();
+
+  if (sh.getName() !== SHEET_PERMINTAAN) return;
+  if (range.getColumn() !== COL_STATUS) return;
+  if (range.getRow() <= 1) return;
+
+  const statusBaru = String(range.getValue()).trim();
+  const row = range.getRow();
+
+  const idPermintaan = sh.getRange(row, COL_ID).getValue();
+  const stokTerpotong = String(sh.getRange(row, COL_STOK_TERPOTONG).getValue()).trim();
+
+  if (!idPermintaan) return;
+
+  if (statusBaru === STATUS_ACC) {
+    prosesAcc_(idPermintaan);
+    return;
+  }
+
+  if (
+    stokTerpotong === 'YA' &&
+    (statusBaru === STATUS_BATAL || statusBaru === STATUS_DITOLAK || statusBaru === STATUS_PENDING)
+  ) {
+    sh.getRange(row, COL_STATUS).setValue(STATUS_ACC);
+    sh.getRange(row, COL_CATATAN).setValue(
+      'Permintaan sudah ACC dan stok sudah terpotong. Tidak bisa dibatalkan langsung.'
+    );
+  }
+}
+
+function prosesAccBarisAktif() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getActiveSheet();
+
+  if (sh.getName() !== SHEET_PERMINTAAN) {
+    SpreadsheetApp.getUi().alert('Buka sheet Permintaan terlebih dahulu.');
+    return;
+  }
+
+  const row = sh.getActiveRange().getRow();
+
+  if (row <= 1) {
+    SpreadsheetApp.getUi().alert('Pilih baris data permintaan.');
+    return;
+  }
+
+  const idPermintaan = sh.getRange(row, COL_ID).getValue();
+
+  if (!idPermintaan) {
+    SpreadsheetApp.getUi().alert('ID Permintaan kosong.');
+    return;
+  }
+
+  sh.getRange(row, COL_STATUS).setValue(STATUS_ACC);
+  prosesAcc_(idPermintaan);
+
+  SpreadsheetApp.getUi().alert('Proses ACC selesai.');
+}
+
+function prosesAcc_(idPermintaan) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const shPermintaan = ss.getSheetByName(SHEET_PERMINTAAN);
+    const shDetail = ss.getSheetByName(SHEET_DETAIL);
+    const shBarang = ss.getSheetByName(SHEET_BARANG);
+    const shLog = ss.getSheetByName(SHEET_LOG);
+
+    const rowPermintaan = cariRowPermintaan_(idPermintaan);
+
+    if (!rowPermintaan) {
+      throw new Error('ID Permintaan tidak ditemukan: ' + idPermintaan);
+    }
+
+    const status = String(shPermintaan.getRange(rowPermintaan, COL_STATUS).getValue()).trim();
+    const stokTerpotong = String(shPermintaan.getRange(rowPermintaan, COL_STOK_TERPOTONG).getValue()).trim();
+
+    if (status !== STATUS_ACC) {
+      return;
+    }
+
+    if (stokTerpotong === 'YA') {
+      shPermintaan.getRange(rowPermintaan, COL_CATATAN).setValue(
+        'Stok sudah pernah terpotong. Proses tidak diulang.'
+      );
+      return;
+    }
+
+    const detailList = getDetailPermintaan_(idPermintaan);
+
+    if (!detailList.length) {
+      shPermintaan.getRange(rowPermintaan, COL_STATUS).setValue(STATUS_PENDING);
+      shPermintaan.getRange(rowPermintaan, COL_CATATAN).setValue(
+        'ACC gagal: detail barang kosong.'
+      );
+      return;
+    }
+
+    const barangMap = getBarangMap_();
+
+    const errorList = [];
+
+    detailList.forEach(item => {
+      const barang = barangMap[item.kode];
+
+      if (!barang) {
+        errorList.push('Barang tidak ditemukan: ' + item.kode);
+        return;
+      }
+
+      if (barang.stok < item.qty) {
+        errorList.push(
+          item.nama + ' stok kurang. Diminta ' + item.qty + ', stok tersedia ' + barang.stok
+        );
+      }
+    });
+
+    if (errorList.length) {
+      shPermintaan.getRange(rowPermintaan, COL_STATUS).setValue(STATUS_PENDING);
+      shPermintaan.getRange(rowPermintaan, COL_CATATAN).setValue(
+        'ACC gagal: ' + errorList.join('; ')
+      );
+      shPermintaan.getRange(rowPermintaan, COL_STOK_TERPOTONG).setValue('TIDAK');
+      return;
+    }
+
+    const now = new Date();
+    const logRows = [];
+
+    detailList.forEach(item => {
+      const barang = barangMap[item.kode];
+
+      const stokAwal = barang.stok;
+      const stokAkhir = stokAwal - item.qty;
+
+      shBarang.getRange(barang.row, 4).setValue(stokAkhir);
+
+      logRows.push([
+        now,
+        idPermintaan,
+        item.kode,
+        item.nama,
+        'KELUAR',
+        item.qty,
+        stokAwal,
+        stokAkhir,
+        'ACC permintaan barang'
+      ]);
+    });
+
+    if (logRows.length) {
+      shLog
+        .getRange(shLog.getLastRow() + 1, 1, logRows.length, logRows[0].length)
+        .setValues(logRows);
+    }
+
+    shPermintaan.getRange(rowPermintaan, COL_STOK_TERPOTONG).setValue('YA');
+    shPermintaan.getRange(rowPermintaan, COL_CATATAN).setValue(
+      'Stok berhasil dipotong pada ' +
+      Utilities.formatDate(now, Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm')
+    );
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getBarangMap_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(SHEET_BARANG);
+
+  const map = {};
+
+  if (!sh || sh.getLastRow() < 2) {
+    return map;
+  }
+
+  const data = sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues();
+
+  data.forEach((row, index) => {
+    const kode = String(row[0] || '').trim();
+
+    if (!kode) return;
+
+    map[kode] = {
+      row: index + 2,
+      kode: kode,
+      nama: String(row[1] || '').trim(),
+      satuan: String(row[2] || '').trim(),
+      stok: Number(row[3]) || 0,
+      stokMinimal: Number(row[4]) || 0
+    };
+  });
+
+  return map;
+}
+
+function getDetailPermintaan_(idPermintaan) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(SHEET_DETAIL);
+
+  if (!sh || sh.getLastRow() < 2) {
+    return [];
+  }
+
+  const data = sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues();
+
+  return data
+    .filter(row => String(row[0]) === String(idPermintaan))
+    .map(row => ({
+      idPermintaan: row[0],
+      kode: String(row[1]),
+      nama: String(row[2]),
+      qty: Number(row[3]) || 0,
+      satuan: String(row[4])
+    }));
+}
+
+function cariRowPermintaan_(idPermintaan) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(SHEET_PERMINTAAN);
+
+  if (!sh || sh.getLastRow() < 2) {
+    return null;
+  }
+
+  const data = sh.getRange(2, COL_ID, sh.getLastRow() - 1, 1).getValues();
+
+  for (let i = 0; i < data.length; i++) {
+    if (String(data[i][0]) === String(idPermintaan)) {
+      return i + 2;
+    }
+  }
+
+  return null;
+}
+
+function buatIdPermintaan_() {
+  const now = new Date();
+  const tanggal = Utilities.formatDate(now, Session.getScriptTimeZone(), 'yyyyMMdd-HHmmss');
+  const random = Math.floor(Math.random() * 9000) + 1000;
+
+  return 'REQ-' + tanggal + '-' + random;
+}
